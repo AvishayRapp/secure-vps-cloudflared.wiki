@@ -1,256 +1,216 @@
-# Cloudflared Secure VPS Setup - Technical Guide for Developers
+# Extended Technical Overview — `setup_cloudflared_vps_auto.sh` and Cloudflare API Integration
 
-## Overview
-This script automates the setup of a Cloudflare-protected VPS with:
-1. Cloudflare Tunnel (cloudflared) installation
-2. Secure SSH access via Cloudflare Access with One-Time PIN (OTP)
-3. Web application protection
-4. Firewall lockdown
+This document offers a comprehensive breakdown of the `setup_cloudflared_vps_auto.sh` script, focusing on its integration with `cloudflared` and the Cloudflare API. It is intended for students majoring in computer science, cybersecurity, or network engineering who possess a foundational understanding of Linux administration, API development, and secure networking principles.
 
-## Prerequisites
-- Cloudflare account with Zone ID, Account ID, and API Token
-- Linux VPS (supported distributions listed below)
-- Root/sudo access
+---
 
-## Script Architecture
+## 1. Understanding `cloudflared`
 
-### 1. Initial Configuration
-```bash
-#!/bin/bash
-set -e
+`cloudflared` is a command-line client that creates a secure, outbound-only tunnel from your VPS to Cloudflare’s edge network. Instead of listening for incoming connections on public IP addresses, the tunnel connects to Cloudflare over HTTPS, enabling a reverse communication path. This significantly reduces the exposed attack surface.
+
+In this script, `cloudflared` is:
+
+* Installed automatically, using package management appropriate for the detected Linux distribution.
+* Authenticated with your Cloudflare account.
+* Configured to manage a named tunnel and bind it to specific services.
+* Enabled as a persistent service managed by `systemd`.
+
+Once established, the tunnel uses WebSockets over TLS to maintain a reliable link. This allows bidirectional communication between the end-user and your VPS without exposing direct inbound network routes.
+
+---
+
+## 2. Cloudflare API Usage
+
+The Cloudflare v4 API is used to automate the setup that normally requires manual dashboard configuration. Every request uses token-based authentication with the header:
+
 ```
-- Shebang specifies bash interpreter
-- `set -e` enables immediate exit on command failure
-
-### 2. Default Configuration
-```bash
-TUNNEL_NAME="main-tunnel"
-APP_HOSTNAME="app.example.com"
-SSH_HOSTNAME="ssh.example.com"
-ZONE_ID=""
-ACCOUNT_ID=""
-API_TOKEN=""
-APPROVED_EMAILS=()
+Authorization: Bearer <API_TOKEN>
 ```
-- Default values that can be overridden by CLI arguments
-- Empty required fields will trigger validation if not provided
 
-### 3. Argument Parsing
-```bash
-for arg in "$@"; do
-  case $arg in
-    --zoneid=*)
-      ZONE_ID="${arg#*=}"
-      ;;
-    --accountid=*)
-      ACCOUNT_ID="${arg#*=}"
-      ;;
-    --apitoken=*)
-      API_TOKEN="${arg#*=}"
-      ;;
-    --apphost=*)
-      APP_HOSTNAME="${arg#*=}"
-      ;;
-    --sshhost=*)
-      SSH_HOSTNAME="${arg#*=}"
-      ;;
-    --emails=*)
-      IFS=',' read -r -a APPROVED_EMAILS <<< "${arg#*=}"
-      ;;
-    *)
-      echo "[!] Unknown option: $arg"
-      exit 1
-      ;;
-  esac
-done
-```
-- Processes command-line arguments using pattern matching
-- Splits comma-separated emails into array
+**Key API Interactions:**
 
-### 4. Validation
-```bash
-if [[ -z "$ZONE_ID" || -z "$ACCOUNT_ID" || -z "$API_TOKEN" || ${#APPROVED_EMAILS[@]} -eq 0 ]]; then
-  echo "Usage: $0 --zoneid=ZONE --accountid=ACCOUNT --apitoken=TOKEN --apphost=HOST --sshhost=HOST --emails=email1,email2"
-  exit 1
-fi
-```
-- Ensures required parameters are provided
-- Displays usage instructions if validation fails
+1. **DNS Record Management**
 
-### 5. Distribution Detection
-```bash
-if [ -f /etc/os-release ]; then
-  . /etc/os-release
-  DISTRO_NAME=$NAME
-  DISTRO_VERSION=$VERSION_ID
-else
-  echo "[!] Cannot detect Linux distribution. Aborting."
-  exit 1
-fi
-```
-- Sources `/etc/os-release` for distribution info
-- Sets variables for package manager selection
+   * **Endpoint:** `POST /zones/:zone_id/dns_records`
+   * **Function:** Creates CNAME records linking your chosen subdomains to the tunnel UUID endpoint.
 
-### 6. Package Manager Configuration
-```bash
-if [[ "$ID" == "ubuntu" || "$ID" == "debian" ]]; then
-  UPDATE_CMD="sudo apt update && sudo apt upgrade -y"
-  INSTALL_CMD="sudo apt install -y"
-elif [[ "$ID" == "rhel" || "$ID" == "rocky" || "$ID" == "almalinux" ]]; then
-  UPDATE_CMD="sudo dnf update -y"
-  INSTALL_CMD="sudo dnf install -y"
-...
-```
-- Defines package manager commands based on detected distribution
-- Supports:
-  - Debian/Ubuntu (apt)
-  - RHEL/Rocky/AlmaLinux (dnf)
-  - Fedora (dnf)
-  - CentOS (yum)
-  - Arch (pacman)
-  - openSUSE (zypper)
+2. **Access Application Creation**
 
-### 7. System Preparation
-```bash
-echo "[+] Updating packages..."
-eval "$UPDATE_CMD"
-echo "[+] Installing dependencies..."
-eval "$INSTALL_CMD" curl jq
-```
-- Updates system packages
-- Installs required dependencies (curl, jq)
+   * **Endpoint:** `POST /accounts/:account_id/access/apps`
+   * **Function:** Defines an application in Cloudflare Zero Trust for SSH access.
 
-### 8. Cloudflared Installation
-```bash
-if [[ "$ID" == "ubuntu" || "$ID" == "debian" ]]; then
-  curl -L https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb
-  sudo dpkg -i cloudflared.deb || sudo apt -f install -y
-  rm cloudflared.deb
-...
-```
-- Installs cloudflared using distribution-appropriate package
-- Handles both .deb and .rpm packages
-- Falls back to package manager if direct install fails
+3. **Access Policy Setup**
 
-### 9. Tunnel Setup
+   * **Endpoint:** `POST /accounts/:account_id/access/apps/:app_id/policies`
+   * **Function:** Establishes rules restricting SSH access to specified email addresses and requiring One-Time PIN authentication.
+
+API responses return JSON, parsed by `jq` to extract relevant IDs and confirm success.
+
+---
+
+## 3. Tunnel Creation Process
+
+The script runs:
+
 ```bash
-cloudflared tunnel login
 cloudflared tunnel create "$TUNNEL_NAME"
 ```
-- Authenticates with Cloudflare
-- Creates named tunnel
 
-### 10. Configuration File
-```bash
-sudo tee $CONFIG_PATH > /dev/null <<EOF
-tunnel: $TUNNEL_NAME
-credentials-file: $CRED_FILE
+This command:
 
+* Registers the tunnel with Cloudflare.
+* Generates a unique UUID.
+* Saves tunnel credentials locally at `~/.cloudflared/<UUID>.json`.
+
+This UUID becomes the core reference for DNS, configuration files, and persistent service settings.
+
+---
+
+## 4. Tunnel Configuration (`config.yml`)
+
+The `/etc/cloudflared/config.yml` file specifies the routing logic. Example:
+
+```yaml
 ingress:
-  - hostname: $APP_HOSTNAME
+  - hostname: app.example.com
     service: http://localhost:8080
-  - hostname: $SSH_HOSTNAME
+  - hostname: ssh.example.com
     service: ssh://localhost:22
   - service: http_status:404
-EOF
 ```
-- Creates YAML config with:
-  - Tunnel reference
-  - Credentials file path
-  - Ingress rules for web and SSH
-  - Default 404 response
 
-### 11. DNS Routing
-```bash
-cloudflared tunnel route dns "$TUNNEL_NAME" "$APP_HOSTNAME"
-cloudflared tunnel route dns "$TUNNEL_NAME" "$SSH_HOSTNAME"
-```
-- Creates DNS records for specified hostnames
+Any requests to `ssh.example.com` are securely forwarded to the local SSH daemon, without exposing TCP port 22 to the public.
 
-### 12. Service Installation
-```bash
-sudo cloudflared service install
-sudo systemctl enable cloudflared --now
-```
-- Installs cloudflared as system service
-- Enables and starts service
+---
 
-### 13. Firewall Configuration
-```bash
-sudo ufw default deny incoming
-sudo ufw default allow outgoing
-sudo ufw disable
-sudo ufw enable
-```
-- Blocks all incoming traffic by default
-- Allows all outgoing traffic
-- Restarts firewall to apply changes
+## 5. Automating DNS Records
 
-### 14. Cloudflare Access Setup
+An example automated request:
+
 ```bash
-ACCESS_APP=$(curl -s -X POST "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/access/apps" \
+curl -X POST "https://api.cloudflare.com/client/v4/zones/$ZONE_ID/dns_records" \
   -H "Authorization: Bearer $API_TOKEN" \
   -H "Content-Type: application/json" \
-  --data "{\"name\":\"SSH Access\",\"domain\":\"$SSH_HOSTNAME\",\"type\":\"self_hosted\",\"session_duration\":\"1h\"}")
+  --data '{
+    "type": "CNAME",
+    "name": "ssh.example.com",
+    "content": "'$TUNNEL_UUID'.cfargotunnel.com",
+    "proxied": true
+  }'
 ```
-- Creates Cloudflare Access application via API
-- Configures for SSH access
 
-### 15. Access Policy
+Setting `proxied` to `true` forces all traffic to pass through Cloudflare’s proxy layer.
+
+---
+
+## 6. Creating an Access Application
+
+This step links your tunnel’s hostname to a Cloudflare Access application:
+
 ```bash
-curl -s -X POST "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/access/apps/$APP_ID/policies" \
+curl -X POST "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/access/apps" \
   -H "Authorization: Bearer $API_TOKEN" \
   -H "Content-Type: application/json" \
-  --data "{\"name\":\"Allow Approved SSH Users\",\"decision\":\"allow\",\"include\":[{\"email\":$EMAIL_JSON}],\"require\":[{\"otp\":{}}]}"
+  --data '{
+    "name": "SSH Access",
+    "domain": "ssh.example.com",
+    "session_duration": "1h"
+  }'
 ```
-- Creates policy that:
-  - Restricts access to approved emails
-  - Requires OTP authentication
-  - Allows access for 1 hour sessions
 
-## Usage Instructions
+The returned `app_id` is critical for defining access policies. The script sets the `session_duration` for the Access application to a fixed value of 1 hour (`1h`). If users want to customize this duration, they can modify it later via the Cloudflare Access Control dashboard for the respective domain. This provides flexibility to adjust session lifetimes according to organizational security policies or user convenience.
 
-1. Run the script with required parameters:
+For managing session duration and other application settings, visit:
+[https://dash.cloudflare.com/?to=/\:account\_id/access/applications](https://dash.cloudflare.com/?to=/:account_id/access/applications)
+(replace `:account_id` with your actual Cloudflare account ID).
+
+---
+
+## 7. Enforcing Access Policies
+
+A policy can look like:
+
 ```bash
-./setup.sh \
-  --zoneid=your_zone_id \
-  --accountid=your_account_id \
-  --apitoken=your_api_token \
-  --apphost=your.app.domain \
-  --sshhost=your.ssh.domain \
-  --emails=user1@example.com,user2@example.com
+curl -X POST "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/access/apps/$APP_ID/policies" \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data '{
+    "name": "Allow Approved SSH Users",
+    "decision": "allow",
+    "include": [{"email": ["user@example.com"]}],
+    "require": [{"otp": true}]
+  }'
 ```
 
-2. To connect via SSH:
+Only listed email addresses can log in, and every login requires OTP verification.
+
+---
+
+## 8. Persistent Service Setup
+
+The script generates a `systemd` unit to:
+
+* Start `cloudflared` after network initialization.
+* Automatically restart after failure.
+* Run in the background without user intervention.
+
+---
+
+## 9. Firewall Rules
+
+The firewall (`ufw`) is configured to:
+
+* Deny all inbound traffic from external IP addresses.
+* Allow outbound traffic for system updates and tunnel operations.
+* Permit only localhost access for SSH, so it can be accessed via the tunnel but never directly.
+
+---
+
+## 10. CLI Arguments
+
+The script supports CLI parameters:
+
+* `--zoneid` — Cloudflare Zone ID
+* `--accountid` — Cloudflare Account ID
+* `--apitoken` — Cloudflare API token
+
+**Example:**
+
 ```bash
-cloudflared access ssh --hostname your.ssh.domain
+./setup_cloudflared_vps_auto.sh --zoneid=abcd1234 --accountid=efgh5678 --apitoken=cfapitoken
 ```
 
-## Error Handling
-- Script exits immediately on any error (`set -e`)
-- Validates required parameters before proceeding
-- Checks for distribution support
-- Verifies API responses
+If omitted, default values inside the script are used.
 
-## Logging
-- Progress messages with `[+]` prefix
-- Error messages with `[!]` prefix
-- Final summary output
+---
 
-## Security Considerations
-- No ports need to be opened on the VPS
-- All traffic routed through Cloudflare's network
-- SSH access protected by:
-  - Email verification
-  - One-Time PIN (OTP)
-  - Cloudflare's authentication infrastructure
+## 11. Full Process Summary
 
-## Supported Distributions
-- Ubuntu/Debian
-- RHEL/Rocky Linux/AlmaLinux
-- Fedora
-- CentOS
-- Arch Linux
-- openSUSE
+1. **Detect Operating System and Select Package Manager**
+   The script begins by reading system files such as `/etc/os-release` to identify the Linux distribution running on the VPS. This is crucial because different distributions use different package managers and commands for installing software. For example, Debian/Ubuntu use `apt`, Fedora/RHEL use `dnf` or `yum`, openSUSE uses `zypper`, and Arch uses `pacman`. Correctly detecting the OS ensures that the script executes the appropriate installation commands for `cloudflared` and other dependencies.
+2. \*\*Install Required Dependencies and \*\*
+   Once the OS is detected, the script updates the system’s package lists and installs essential tools such as `curl` (for making HTTP requests), `jq` (for parsing JSON responses from the Cloudflare API), and `cloudflared` itself. This ensures that the server has all necessary components to establish the Cloudflare tunnel and interact with the API.
+3. **Authenticate with Cloudflare**
+   Using the provided API token, the script authenticates all API calls to Cloudflare’s infrastructure. This token is passed as a Bearer token in HTTP headers, allowing the script to securely create DNS records, tunnels, and access policies programmatically without manual intervention.
+4. **Create a Tunnel and Save Credentials**
+   The script runs `cloudflared tunnel create` with a specified tunnel name, which registers a new Cloudflare tunnel. This process generates a unique UUID and a credentials JSON file stored on the VPS (commonly in `~/.cloudflared`). These credentials authenticate the VPS with Cloudflare’s edge network, allowing persistent, secure tunneling.
+5. **Generate a Routing Configuration File**
+   The script writes or updates the YAML configuration file (usually at `/etc/cloudflared/config.yml`). This file defines ingress rules that map public hostnames to local backend services such as HTTP servers or the SSH daemon. For example, it routes requests to `ssh.example.com` through the tunnel to `localhost:22` (SSH), ensuring all SSH traffic flows securely through Cloudflare.
+6. **Create DNS Records for Application and SSH Endpoints**
+   Leveraging Cloudflare’s API, the script programmatically creates DNS CNAME records for the application hostname and the SSH hostname. These records point to the tunnel’s UUID-based address (e.g., `<UUID>.cfargotunnel.com`), ensuring that DNS resolution routes traffic only via Cloudflare’s proxy layer, not directly to the VPS IP.
+7. **Configure and Enable Persistent Service**
+   A `systemd` service file is created and enabled to manage the `cloudflared` daemon. This ensures the tunnel service starts automatically on boot, maintains persistent connectivity, and restarts automatically if it fails, providing high availability and reliability.
+8. **Apply Strict Firewall Restrictions**
+   The script configures firewall rules (commonly via `ufw` or native `iptables`) to deny all inbound traffic except localhost. This blocks any direct incoming connections on all ports, including SSH, preventing exposure of the VPS IP. The only allowed access path is through the Cloudflare tunnel.
+9. **Create a Cloudflare Access Application**
+   The script uses the API to create a Zero Trust application in Cloudflare Access specifically for SSH access. This application acts as a gateway for SSH connections, integrating identity-based access control.
+10. **Enforce OTP-Enabled Allowlist Policies**
+    Access policies are applied that restrict login to specific approved email addresses. Additionally, these policies require One-Time PIN (OTP) verification, adding a strong second factor to user authentication. This means only verified users who complete OTP authentication can access the SSH service via the tunnel.
+11. **Provide Final Connection Instructions**
+    After setup, the script prints clear instructions for users to install `cloudflared` on their local machines and connect through the secure tunnel. This includes command examples like `cloudflared access ssh --hostname ssh.example.com` and guidance on OTP login.
 
-This script provides a complete, secure setup for VPS infrastructure with minimal manual configuration required. The tunnel architecture ensures the VPS has no publicly exposed ports while maintaining secure access via Cloudflare's global network.
+---
+
+### Final Result
+
+With all these steps, your VPS is secured behind Cloudflare’s network, with no open public ports and all traffic forced through a verified, encrypted tunnel. Access is controlled by robust identity verification and OTP authentication, drastically reducing attack surfaces and improving operational security.

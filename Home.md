@@ -122,7 +122,7 @@ The returned `app_id` is critical for defining access policies. The script sets 
 
 For managing session duration and other application settings, visit:
 [https://dash.cloudflare.com/?to=/\:account\_id/access/applications](https://dash.cloudflare.com/?to=/:account_id/access/applications)
-(replace `:account_id` with your actual Cloudflare account ID).
+(replace `$ACCOUNT_ID` with your actual Cloudflare account ID).
 
 ---
 
